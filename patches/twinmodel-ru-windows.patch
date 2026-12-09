@@ -1,0 +1,1259 @@
+diff --git a/TwinModel/tools/xodr_signals.py b/TwinModel/tools/xodr_signals.py
+index 17fc929..511f7c3 100644
+--- a/TwinModel/tools/xodr_signals.py
++++ b/TwinModel/tools/xodr_signals.py
+@@ -94,7 +94,8 @@ def _crossings_by_road(xodr_path):
+     return out
+ 
+ 
+-def main(xodr_path: str, out_path: str, kinds=(TL_TYPE, PED_TYPE), crossing_m: float = 25.0, twin_path=None) -> int:
++def main(xodr_path: str, out_path: str, kinds=(TL_TYPE, PED_TYPE), crossing_m: float = 25.0,
++         twin_path=None, skip_unresolved=False) -> int:
+     with open(xodr_path) as f:
+         text = f.read()
+     xml_root = etree.fromstring(text.encode())
+@@ -115,18 +116,26 @@ def main(xodr_path: str, out_path: str, kinds=(TL_TYPE, PED_TYPE), crossing_m: f
+     from twinmodel.pole_placement import PolePlacer
+     from shapely.geometry import Point
+     placer = PolePlacer(TwinModel.load(twin_path))
+-    for lm in sorted(cmap.get_all_landmarks(), key=lambda lm: lm.id):
++    landmarks = list(cmap.get_all_landmarks())
++    selected = {rig_anchors.get(lm.id, lm.id) for lm in landmarks if not kinds or lm.type in kinds}
++    for lm in sorted(landmarks, key=lambda lm: lm.id):
+         if rig_anchors.get(lm.id, lm.id) != lm.id:
+             continue
++        if skip_unresolved and lm.id not in selected:
++            continue
+         loc = lm.transform.location
+         placements[lm.id] = placer.place(lm.id, Point(loc.x, -loc.y))
+     unresolved = {k: v for k, v in placements.items() if v["status"] != "ok"}
+-    if unresolved:
++    if unresolved and not skip_unresolved:
+         raise ValueError("Unsafe pole placement; no output written: " + json.dumps(unresolved))
++    if unresolved:
++        print("Unresolved pole locations skipped: " + ", ".join(unresolved))
+     out = []
+-    for lm in cmap.get_all_landmarks():
++    for lm in landmarks:
+         if kinds and lm.type not in kinds:
+             continue
++        if rig_anchors.get(lm.id, lm.id) in unresolved:
++            continue
+         t = lm.transform
+         rec = {"id": lm.id, "type": lm.type, "subtype": lm.sub_type, "name": lm.name,
+                "country": lm.country, "road_id": lm.road_id, "s": lm.s, "t": lm.t,
+@@ -181,5 +190,7 @@ if __name__ == "__main__":
+     ap.add_argument("--crossing-m", type=float, default=25.0,
+                     help="a crosswalk this close on the same road marks the signal has_crossing")
+     ap.add_argument("--twin", help="Final baked .twin geometry for safe physical pole placement; auto-detected beside xodr")
++    ap.add_argument("--skip-unresolved", action="store_true",
++                    help="export the resolved poles and report the IDs that lack safe support")
+     a = ap.parse_args()
+-    sys.exit(main(a.xodr, a.out, tuple(a.types), a.crossing_m, a.twin))
++    sys.exit(main(a.xodr, a.out, tuple(a.types), a.crossing_m, a.twin, a.skip_unresolved))
+diff --git a/TwinModel/twinmodel/cli.py b/TwinModel/twinmodel/cli.py
+index 7c49716..7ce7f2e 100644
+--- a/TwinModel/twinmodel/cli.py
++++ b/TwinModel/twinmodel/cli.py
+@@ -410,6 +410,19 @@ def apply_bridge_profiles(model: TwinModel, elevation: Elevation,
+                     d_head = d_tail = max(d_head, d_tail, deficit)
+             d_head = min(d_head, E.max_deck_lift_m)
+             d_tail = min(d_tail, E.max_deck_lift_m)
++            if E.max_deck_grade is not None and deficits:
++                # A crossing near the fixed end produces an excessive tilt if solved
++                # by pivoting the free end. Keep the DEM grade within the configured
++                # limit and lift both ends only as much as clearance requires.
++                limit = E.max_deck_grade * span
++                raw_delta = z_tail - z_head
++                delta = float(np.clip(raw_delta, -limit, limit)) - raw_delta
++                d_head, d_tail = max(0.0, -delta), max(0.0, delta)
++                residual = max(deficit - (d_head + (d_tail - d_head) * s / span)
++                               for s, deficit in deficits)
++                if residual > 0:
++                    d_head += residual
++                    d_tail += residual
+             if d_head > 0.0 or d_tail > 0.0:
+                 log.info("deck chain %s (%d roads, %.0f m, %s end%s free): lifted %+.2f / %+.2f m "
+                          "to clear %d sample(s) of the roads below by %.1f m",
+@@ -612,10 +625,12 @@ def weld_deck_abutments(model: TwinModel, roads: dict[str, Road],
+             dz = _contact_z(d, end) - _contact_z(a, link.contact)
+             if abs(dz) < 0.02:
+                 continue
++            limit = profiles.get().elevation.max_deck_grade
++            blend = max(blend_m, abs(dz) / limit) if limit and what == "abutment" else blend_m
+             log.info("%s %s/%s -> %s/%s: welded a %+.2f m step, blended over %.0f m",
+-                     what, d.id, end, a.id, link.contact, dz, blend_m)
++                     what, d.id, end, a.id, link.contact, dz, blend)
+             welded += 1
+-            cur, contact, rest, budget, guard = a, link.contact, dz, blend_m, 0
++            cur, contact, rest, budget, guard = a, link.contact, dz, blend, 0
+             while cur is not None and abs(rest) > 0.02 and budget > 0.5 and guard < 8:
+                 rest = _blend_from_contact(cur, contact, rest, budget)
+                 budget -= cur.length
+diff --git a/TwinModel/twinmodel/datum.py b/TwinModel/twinmodel/datum.py
+index 7aae213..d907c2c 100644
+--- a/TwinModel/twinmodel/datum.py
++++ b/TwinModel/twinmodel/datum.py
+@@ -251,7 +251,11 @@ class RoadDatum:
+             if tree_l is not None:
+                 mi = np.flatnonzero(miss)
+                 d1, i1 = tree_l.query(q[mi], k=1)
+-                take = np.atleast_1d(d1) <= self.layer_fallback
++                if int(layer) == 0 and profiles.get().elevation.terrain_smoothing_m > 0:
++                    # The ground should not inherit the deck's height beside a bridge.
++                    take = np.ones(len(mi), dtype=bool)
++                else:
++                    take = np.atleast_1d(d1) <= self.layer_fallback
+                 if take.any():
+                     gi = idx_l[np.atleast_1d(i1)[take]]
+                     z1, d1p = self._project(q[mi[take]], gi)
+@@ -355,6 +359,11 @@ def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
+     for jid, items in contacts.items():
+         P = np.array([xyz for _, _, xyz in items])
+         plane = _fit_plane(P)
++        if E.max_junction_grade is not None:
++            grade = float(np.linalg.norm(plane[:2]))
++            if grade > E.max_junction_grade:
++                plane[:2] *= E.max_junction_grade / grade
++                plane[2] = P[:, 2].mean() - plane[:2] @ P[:, :2].mean(axis=0)
+         planes[jid] = plane
+         target = plane[0] * P[:, 0] + plane[1] * P[:, 1] + plane[2]
+         for (rid, at_end, xyz), zt in zip(items, target):
+@@ -377,6 +386,9 @@ def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
+         else:
+             w0 = 1.0 - s / L
+             w1 = s / L
++        if E.max_junction_grade is not None:
++            w0 = w0 * w0 * (3.0 - 2.0 * w0)
++            w1 = w1 * w1 * (3.0 - 2.0 * w1)
+         r.reference_line = _with_z(r.reference_line, c[:, 2] + d0 * w0 + d1 * w1)
+     # connecting roads: on the plane in the interior (so crossing roads agree), but starting
+     # and ending at the linked road's contact z -- lanes have flat cross-sections, so a lane
+@@ -410,6 +422,9 @@ def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
+             bl = min(conn_blend_m, 0.5 * L)
+             w0 = np.clip(1.0 - s / bl, 0.0, 1.0)
+             w1 = np.clip(1.0 - (L - s) / bl, 0.0, 1.0)
++            if E.max_junction_grade is not None:
++                w0 = w0 * w0 * (3.0 - 2.0 * w0)
++                w1 = w1 * w1 * (3.0 - 2.0 * w1)
+             z = z + d0 * w0 + d1 * w1
+         r.reference_line = _with_z(r.reference_line, z)
+         n_conn += 1
+diff --git a/TwinModel/twinmodel/export/mesh.py b/TwinModel/twinmodel/export/mesh.py
+index d3dd6f5..821bd01 100644
+--- a/TwinModel/twinmodel/export/mesh.py
++++ b/TwinModel/twinmodel/export/mesh.py
+@@ -223,8 +223,31 @@ def _z(model: TwinModel, xy: np.ndarray, z_offset: float,
+ 
+ 
+ def _add_surface(w: _ObjWriter, model: TwinModel, geom: BaseGeometry, z_offset: float,
+-                 group: str, subdivide: bool, layer: Optional[int] = None) -> int:
+-    polys = _grid_split(geom, profiles.get().elevation.mesh_grid_m) if subdivide else _polygons(geom)
++                 group: str, subdivide: bool, layer: Optional[int] = None, ground_z=None) -> int:
++    elevation_rules = profiles.get().elevation
++    grid_m = elevation_rules.mesh_grid_m
++    if ground_z is not None:
++        grid_m = max(grid_m, elevation_rules.terrain_smoothing_m)
++    polys = _grid_split(geom, grid_m) if subdivide else _polygons(geom)
++    if ground_z is not None:
++        # Query the continuous terrain in batches instead of once per little grid square.
++        vertices, indices = [], []
++        offset = 0
++        for poly in polys:
++            verts, faces = triangulate_polygon(poly)
++            if len(faces):
++                vertices.append(verts)
++                indices.append(faces + offset)
++                offset += len(verts)
++        if not indices:
++            return 0
++        xy = np.concatenate(vertices)
++        faces = np.concatenate(indices)
++        samples = np.concatenate([ground_z(chunk) for chunk in
++                                  np.array_split(xy, (len(xy) + 4095) // 4096)])
++        base = w.add_vertices(np.column_stack([xy, samples + z_offset]))
++        w.add_faces(group, faces, base)
++        return len(faces)
+     n = 0
+     for poly in polys:
+         verts, faces = triangulate_polygon(poly)
+diff --git a/TwinModel/twinmodel/export/ue.py b/TwinModel/twinmodel/export/ue.py
+index e135027..af3d45a 100644
+--- a/TwinModel/twinmodel/export/ue.py
++++ b/TwinModel/twinmodel/export/ue.py
+@@ -25,15 +25,15 @@ import json
+ import logging
+ import math
+ import struct
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from pathlib import Path
+ from typing import Iterable, Optional
+ 
+ import numpy as np
+ import shapely
+-from shapely.geometry import LineString, Polygon, box
++from shapely.geometry import LineString, Point, Polygon, box
+ from shapely.geometry.base import BaseGeometry
+-from shapely.ops import unary_union
++from shapely.ops import nearest_points, unary_union
+ 
+ from .. import profiles
+ from ..model import Building, CurbLine, Road, TwinModel, road_osm_layer
+@@ -465,7 +465,7 @@ def plate_wall_rings(geom: BaseGeometry, inset: float = PLATE_WALL_INSET) -> lis
+ 
+ 
+ def _add_plate_walls(mb_of, model: TwinModel, geom: BaseGeometry, z_top_offset: float,
+-                     layer: Optional[int], subdivide: bool, tile_m: float) -> int:
++                     layer: Optional[int], subdivide: bool, tile_m: float, ground_z=None) -> int:
+     """Closed-prism side walls of a raised plate: every perimeter ring, plate top down to
+     ``SKIRT_DROP`` under the datum. ``mb_of(tile)`` returns the builder for a tile."""
+     n = 0
+@@ -474,8 +474,9 @@ def _add_plate_walls(mb_of, model: TwinModel, geom: BaseGeometry, z_top_offset:
+             continue
+         line = ring.segmentize(profiles.get().elevation.mesh_grid_m) if subdivide else ring
+         xy = np.asarray(line.coords, dtype=np.float64)[:, :2]
+-        z1 = _z(model, xy, z_top_offset, layer)
+-        z0 = _z(model, xy, 0.0, layer) - SKIRT_DROP
++        base = _z(model, xy, 0.0, layer) if ground_z is None else ground_z(xy)
++        z1 = base + z_top_offset
++        z0 = base - SKIRT_DROP
+         cen = line.centroid
+         n += _add_wall_ring(mb_of(_tile_index(cen.x, cen.y, tile_m)), line, z1, z0,
+                             curb_uv=CURB_TEX_BAND_M)
+@@ -743,6 +744,44 @@ def _profile_building_rules() -> tuple[float, int]:
+     return float(b.level_height_m), int(b.default_levels)
+ 
+ 
++def _smooth_ground_sampler(model, surfaces, pavement):
++    """Interpolate one continuous ground field while holding exact road-edge heights."""
++    from scipy.interpolate import RegularGridInterpolator
++    from scipy.ndimage import gaussian_filter
++    from shapely import STRtree
++
++    radius = profiles.get().elevation.terrain_smoothing_m
++    if radius <= 0 or model.elevation is None or not surfaces:
++        return None
++    bounds = np.array([s.geometry.bounds for s in surfaces if not s.geometry.is_empty])
++    if not len(bounds):
++        return None
++    x0, y0 = bounds[:, :2].min(axis=0) - GROUND_PLANE_MARGIN - radius
++    x1, y1 = bounds[:, 2:].max(axis=0) + GROUND_PLANE_MARGIN + radius
++    step = max(radius, math.sqrt((x1 - x0) * (y1 - y0) / 200000.0))
++    xs, ys = np.arange(x0, x1 + step, step), np.arange(y0, y1 + step, step)
++    xx, yy = np.meshgrid(xs, ys)
++    points = np.column_stack((xx.ravel(), yy.ravel()))
++    heights = np.concatenate([_z(model, chunk, 0.0, 0)
++                              for chunk in np.array_split(points, math.ceil(len(points) / 4096))])
++    raster = gaussian_filter(heights.reshape(xx.shape), sigma=radius / step)
++    interpolate = RegularGridInterpolator((ys, xs), raster, bounds_error=False, fill_value=None)
++    edge = STRtree([poly for _, tile in _tiles_of(pavement, 40.0) for poly in _polygons(tile)])
++    blend = 2 * radius
++
++    def sample(xy):
++        smoothed = np.asarray(interpolate(xy[:, ::-1]))
++        if len(edge.geometries):
++            pairs, distances = edge.query_nearest(shapely.points(xy), max_distance=blend,
++                                                   all_matches=False, return_distance=True)
++            near = pairs[0]
++            t = distances / blend
++            w = t * t * (3.0 - 2.0 * t)
++            smoothed[near] = w * smoothed[near] + (1 - w) * _z(model, xy[near], 0.0, 0)
++        return smoothed
++    return sample
++
++
+ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
+               xodr_path: Optional[Path | str] = None, tile_m: float = 250.0,
+               buildings: bool = True) -> dict:
+@@ -765,18 +804,31 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
+     # base surfaces: roads (drivable / parking) and the raised plates; crossings that lie on
+     # the drivable surface are overlays (below), crossings that are cut out of it are road.
+     M = profiles.get().marking
+-    road_union = unary_union([s.geometry for s in model.surfaces if s.kind in ("drivable", "parking")])
+-    road_cover = road_union.buffer(0.02) if not road_union.is_empty else None
+-    plates_union = unary_union([s.geometry for s in model.surfaces if s.kind in SKIRT_KINDS])
+-    cover_union = unary_union([s.geometry for s in model.surfaces])
++    by_layer = {}
++    for surface in model.surfaces:
++        by_layer.setdefault(int(surface.tags.get("layer") or 0), []).append(surface)
++    road_cover, paved_by_layer, gaps_by_layer = {}, {}, {}
++    for layer, surfaces in by_layer.items():
++        roads = unary_union([s.geometry for s in surfaces if s.kind in ("drivable", "parking")])
++        plates = unary_union([s.geometry for s in surfaces if s.kind in SKIRT_KINDS])
++        cover = unary_union([s.geometry for s in surfaces])
++        gaps = road_plate_gaps(roads, plates, cover)
++        road_cover[layer] = roads.buffer(0.02)
++        gaps_by_layer[layer] = gaps
++        paved_by_layer[layer] = unary_union(
++            [roads, gaps] + [s.geometry for s in surfaces if s.kind == "crossing"])
++    ground_z = _smooth_ground_sampler(model, by_layer.get(0, []),
++                                      paved_by_layer.get(0, shapely.Polygon()))
+     overlays: list[tuple] = []   # (surface, polygon) crossings drawn on the road mesh
++    plate_groups: dict[tuple[int, float], list[BaseGeometry]] = {}
+     n_cross_overlay = n_cross_base = 0
+     for s in model.surfaces:
+         kind = s.kind if s.kind in KIND_MATERIAL else "drivable"
+         layer = s.tags.get("layer")
++        layer_key = int(layer or 0)
+         if s.kind == "crossing":
+             for poly in _polygons(s.geometry):
+-                if road_cover is not None and road_cover.contains(poly):
++                if road_cover[layer_key].contains(poly):
+                     overlays.append((s, poly))
+                     n_cross_overlay += 1
+                 else:
+@@ -784,14 +836,24 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
+                     for tile, piece in _tiles_of(poly, tile_m):
+                         _add_surface(mb(layer, kind, tile), model, piece, s.z_offset, kind, subdivide, layer)
+             continue
+-        for tile, piece in _tiles_of(s.geometry, tile_m):
+-            _add_surface(mb(layer, kind, tile), model, piece, s.z_offset, kind, subdivide, layer)
++        geometry = s.geometry
++        if kind in SKIRT_KINDS:
++            # Use the same clipped outline for the top and the vertical plate walls.
++            geometry = geometry.difference(paved_by_layer[layer_key])
++            if not geometry.is_empty:
++                key = (layer_key, round(float(s.z_offset), 4))
++                plate_groups.setdefault(key, []).append(geometry)
++        sampler = ground_z if layer_key == 0 and kind in SKIRT_KINDS else None
++        for tile, piece in _tiles_of(geometry, tile_m):
++            _add_surface(mb(layer, kind, tile), model, piece, s.z_offset, kind, subdivide,
++                         layer, ground_z=sampler)
+     # slots between the road and the raised plates get paved (see road_plate_gaps)
+-    gaps = road_plate_gaps(road_union, plates_union, cover_union)
+-    n_gap_m2 = float(gaps.area) if not gaps.is_empty else 0.0
+-    for poly in _polygons(gaps):
+-        for tile, piece in _tiles_of(poly, tile_m):
+-            _add_surface(mb(0, "drivable", tile), model, piece, 0.0, "drivable", subdivide, None)
++    n_gap_m2 = sum(gaps.area for gaps in gaps_by_layer.values())
++    for layer, gaps in gaps_by_layer.items():
++        for poly in _polygons(gaps):
++            for tile, piece in _tiles_of(poly, tile_m):
++                _add_surface(mb(layer, "drivable", tile), model, piece, 0.0,
++                             "drivable", subdivide, layer)
+     # the road mesh per layer: what overlays sit on
+     roadz: dict[int, RoadMeshZ] = {}
+     for layer in sorted({int(k[0]) for k in builders}):
+@@ -814,22 +876,25 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
+                 c = stripe.centroid
+                 _add_overlay(mb(layer, "marking_white", _tile_index(c.x, c.y, tile_m)), model,
+                              stripe, s.z_offset + M.z, layer, rz(layer), OVERLAY_GRID)
++    # Keep curb lines on the pavement edge; remove stale lines inside reworked approaches.
++    road_interiors = {layer: area.buffer(-0.015) for layer, area in paved_by_layer.items()}
+     for c in model.curbs:
+-        cen = c.geometry.centroid
+-        _add_curb_strip(mb(c.layer, "curb", _tile_index(cen.x, cen.y, tile_m)), model, c, subdivide)
++        interior = road_interiors.get(int(c.layer or 0))
++        geometry = c.geometry if interior is None else c.geometry.difference(interior)
++        for line in shapely.get_parts(geometry):
++            if line.geom_type == "LineString" and not line.is_empty:
++                cen = line.centroid
++                _add_curb_strip(mb(c.layer, "curb", _tile_index(cen.x, cen.y, tile_m)),
++                                model, replace(c, geometry=line), subdivide)
+     # raised plates are closed prisms: one union per (layer, top height) so flush neighbours
+     # (sidewalk | grass fill) share no interior wall, then a wall along the whole perimeter of
+     # every polygon, inset a hair behind the curb strips. Walls live in the ``riser`` assets
+     # (curb concrete, SideWalk semantic).
+-    plate_groups: dict[tuple[int, float], list[BaseGeometry]] = {}
+-    for s in model.surfaces:
+-        if s.kind in SKIRT_KINDS:
+-            key = (int(s.tags.get("layer") or 0), round(float(s.z_offset), 4))
+-            plate_groups.setdefault(key, []).append(s.geometry)
+     n_wall_faces = 0
+     for (layer, z_top), geoms in sorted(plate_groups.items()):
+         n_wall_faces += _add_plate_walls(lambda tile, lay=layer: mb(lay, "riser", tile), model,
+-                                         unary_union(geoms), z_top, layer, subdivide, tile_m)
++                                         unary_union(geoms), z_top, layer, subdivide, tile_m,
++                                         ground_z=ground_z if layer == 0 else None)
+     for mk in model.markings:
+         if mk.geometry is None or mk.geometry.is_empty:
+             continue
+@@ -850,19 +915,27 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
+     if minx is not None:
+         slab = box(minx - GROUND_PLANE_MARGIN, miny - GROUND_PLANE_MARGIN,
+                    maxx + GROUND_PLANE_MARGIN, maxy + GROUND_PLANE_MARGIN)
+-        for tile, piece in _tiles_of(slab, tile_m):
++        # The slab follows the terrain on a coarser grid. Leave a hole at ground-level
++        # roads so its triangles cannot rise through the finer road mesh.
++        slab_floor = slab.difference(paved_by_layer[0]) if 0 in paved_by_layer else slab
++        if ground_z is not None:
++            slab_floor = slab_floor.difference(unary_union(
++                [g for (layer, _), geoms in plate_groups.items() if layer == 0 for g in geoms]))
++        for tile, piece in _tiles_of(slab_floor, tile_m):
+             b = mb(0, "groundplane", tile)
+             for poly in _grid_split(piece, GROUND_PLANE_GRID):
+                 verts, faces = triangulate_polygon(poly)
+                 if len(faces) == 0:
+                     continue
+-                zz = np.asarray(model.sample_z(verts[:, 0], verts[:, 1]), dtype=np.float64)
+-                base0 = b.add_vertices(np.column_stack([verts, zz - GROUND_PLANE_DROP]))
++                zz = (ground_z(verts) + profiles.get().sidewalk.z if ground_z is not None
++                      else _z(model, verts, -GROUND_PLANE_DROP))
++                base0 = b.add_vertices(np.column_stack([verts, zz]))
+                 b.add_faces("groundplane", faces, base0)
+         # boundary wall: CW ring so the right-hand normal points inward (faces the map)
+         rim = LineString(shapely.geometry.polygon.orient(slab, -1.0).exterior.coords).segmentize(GROUND_PLANE_GRID)
+         xy = np.asarray(rim.coords)[:, :2]
+-        zg = np.asarray(model.sample_z(xy[:, 0], xy[:, 1]), dtype=np.float64) - GROUND_PLANE_DROP
++        zg = (ground_z(xy) + profiles.get().sidewalk.z if ground_z is not None
++              else _z(model, xy, -GROUND_PLANE_DROP))
+         n_boundary = _add_wall_ring(mb(0, "boundary", (0, 0)), rim, zg + BOUNDARY_WALL_HEIGHT, zg)
+     else:
+         n_boundary = 0
+@@ -873,8 +946,11 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
+     buildings_out: list[dict] = []
+     if buildings:
+         drivable = unary_union([s.geometry for s in model.surfaces
+-                                if s.kind in ("drivable", "parking", "crossing")])
+-        drivable = drivable.buffer(0.25) if not drivable.is_empty else None
++                                if s.kind in ("drivable", "parking", "crossing")
++                                and int(s.tags.get("layer") or 0) == 0])
++        clearance = profiles.get().building.road_clearance_m
++        if not drivable.is_empty and clearance > 0:
++            drivable = drivable.buffer(clearance)
+         for idx, b in enumerate(model.buildings):
+             fp = clip_building_footprint(b, drivable)
+             if fp is None:
+@@ -931,6 +1007,65 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
+                           "model": [round(cx, 2), round(cy, 2), round(z, 2)]})
+     allmin = np.array([a["bbox_ue"]["min"] for a in assets]).min(axis=0).tolist() if assets else [0, 0, 0]
+     allmax = np.array([a["bbox_ue"]["max"] for a in assets]).max(axis=0).tolist() if assets else [0, 0, 0]
++    osm_objects = []
++    pavement = paved_by_layer.get(0, shapely.Polygon())
++    ground_surfaces = [s for s in by_layer.get(0, []) if s.kind in SKIRT_KINDS]
++    building_footprints = unary_union([b.footprint for b in model.buildings])
++    for obj in model.objects:
++        if obj.kind not in ("tree", "street_lamp", "bus_stop"):
++            continue
++        point = obj.position
++        if pavement.covers(point) or building_footprints.covers(point):
++            continue
++        x, y = point.x, point.y
++        z = (float(ground_z(np.array([[x, y]]))[0]) if ground_z is not None
++             else float(model.sample_z(x, y, layer=0)))
++        z += max((s.z_offset for s in ground_surfaces if s.geometry.covers(point)),
++                 default=profiles.get().sidewalk.z if ground_z is not None else 0.0)
++        yaw = 0.0
++        kind = obj.kind
++        if kind == "bus_stop" and not pavement.is_empty:
++            road_edge = nearest_points(point, pavement)[1]
++            yaw = math.degrees(math.atan2(y - road_edge.y, road_edge.x - x)) - 90.0
++            # The shelter is nearly 4 m wide: use its full rotated footprint when
++            # deciding whether the tagged position can carry the shelter.
++            if obj.tags.get("shelter") == "yes":
++                from shapely.affinity import rotate
++                footprint = rotate(box(x - 2.0, y - 0.7, x + 2.0, y + 0.7), -yaw, origin=(x, y))
++                if not footprint.intersects(pavement) and not footprint.intersects(building_footprints):
++                    kind = "bus_shelter"
++        osm_objects.append({"id": obj.id, "kind": kind, "yaw": yaw,
++                            "position_ue": [x * UE_SCALE, -y * UE_SCALE, z * UE_SCALE]})
++    if profiles.get().plant_unmapped_ground and not any(o.kind == "tree" for o in model.objects):
++        grass = unary_union([s.geometry for s in ground_surfaces if s.kind in ("ground", "verge")])
++        avoid = unary_union([pavement, building_footprints,
++                             *[s.geometry for s in ground_surfaces if s.kind == "sidewalk"]])
++        planting = grass.difference(avoid.buffer(3.0)).buffer(-1.0)
++        if not planting.is_empty:
++            x0, y0, x1, y1 = planting.bounds
++            spacing = max(11.0, math.sqrt((x1 - x0) * (y1 - y0) / 2500))
++            rng = np.random.default_rng(13)
++            candidates = [(x, y) for x in np.arange(x0 + spacing / 2, x1, spacing)
++                          for y in np.arange(y0 + spacing / 2, y1, spacing)]
++            rng.shuffle(candidates)
++            n = 0
++            for x, y in candidates:
++                x, y = np.array([x, y]) + rng.uniform(-2.5, 2.5, 2)
++                if not planting.covers(Point(x, y)):
++                    continue
++                if any(math.hypot(x * UE_SCALE - o["position_ue"][0],
++                                  -y * UE_SCALE - o["position_ue"][1]) < 450
++                       for o in osm_objects):
++                    continue
++                n += 1
++                z = (float(ground_z(np.array([[x, y]]))[0]) + profiles.get().sidewalk.z
++                     if ground_z is not None else float(model.sample_z(x, y, layer=0)))
++                osm_objects.append({"id": f"generated_tree_{n}", "kind": "tree",
++                                    "source": "generated", "yaw": float(rng.uniform(0, 360)),
++                                    "scale": float(rng.uniform(0.65, 1.0)),
++                                    "position_ue": [x * UE_SCALE, -y * UE_SCALE, z * UE_SCALE]})
++                if n == 240:
++                    break
+     manifest = {
+         "schema": MANIFEST_SCHEMA,
+         "name": name,
+@@ -950,6 +1085,7 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
+         "spawn_points": sp,
+         "junctions": junctions,
+         "buildings": buildings_out,
++        "osm_objects": osm_objects,
+         "stats": {"assets": len(assets), "triangles": int(sum(a["triangles"] for a in assets)),
+                   "spawn_points": len(sp), "buildings": len(model.buildings) if buildings else 0,
+                   "buildings_clipped_by_roads": n_clipped, "buildings_skipped": n_skipped,
+diff --git a/TwinModel/twinmodel/ingest/imagery.py b/TwinModel/twinmodel/ingest/imagery.py
+index 9cac88e..dfe0452 100644
+--- a/TwinModel/twinmodel/ingest/imagery.py
++++ b/TwinModel/twinmodel/ingest/imagery.py
+@@ -26,6 +26,8 @@ Providers (names understood by ``profiles.DataSources.ortho``):
+   the WMS 1.3.0 endpoint ``.../services/USGSNAIPPlus/ImageServer/WMSServer`` with layer
+   ``USGSNAIPPlus:NaturalColor`` (``image/tiff``, EPSG:3857/4326). Requested at NAIP_RES
+   (0.6 mercator-metres, ~0.5 m ground at 37°N) then resampled to the model grid.
++* ``esri_world`` — Esri World Imagery global ArcGIS MapServer export (EPSG:3857); coverage and
++  resolution vary by location.
+ * ``osm_tiles`` — openstreetmap-carto z19 tiles (``osmtiles.fetch_osm_tiles``), a last-resort
+   *visual* layer, not imagery.
+ 
+@@ -210,6 +212,11 @@ NAIP_WMS_LAYER = "USGSNAIPPlus:NaturalColor"
+ NAIP_CRS = "EPSG:3857"
+ NAIP_RES = 0.6           # request resolution in EPSG:3857 units (service native 0.3)
+ NAIP_MAX_PX = 4000       # ImageServer maxImageWidth/Height
++ESRI_WORLD_EXPORT_URL = ("https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/"
++                         "MapServer/export")
++ESRI_WORLD_CRS = "EPSG:3857"
++ESRI_WORLD_RES = 1.0
++ESRI_WORLD_MAX_PX = 2048
+ DEFAULT_SOURCES: tuple[str, ...] = ("icgc", "ign_es", "osm_tiles")
+ 
+ 
+@@ -372,6 +379,41 @@ def _fetch_naip(frame: LocalFrame, bbox_swne, resolution: float, grid, **_) -> O
+     return _to_image(dst, grid, resolution, "naip", detail)
+ 
+ 
++def _esri_world_tile(session, bbox, w: int, h: int) -> bytes:
++    """Fetch a tile and attach the requested Web Mercator bounds as GeoTIFF metadata."""
++    from rasterio.io import MemoryFile
++    from rasterio.transform import from_bounds
++    from PIL import Image
++    params = dict(bbox=",".join(f"{v:.3f}" for v in bbox), bboxSR=3857, imageSR=3857,
++                  size=f"{w},{h}", format="png32", transparent="false", f="image")
++    r = session.get(ESRI_WORLD_EXPORT_URL, params=params, timeout=REQUEST_TIMEOUT)
++    r.raise_for_status()
++    ctype = r.headers.get("content-type", "")
++    if not ctype.startswith("image/"):
++        raise RuntimeError(f"Esri World Imagery export returned {ctype}: {r.text[:300]}")
++    import io as _io
++    with Image.open(_io.BytesIO(r.content)) as im:
++        rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
++    with MemoryFile() as mem:
++        with mem.open(driver="GTiff", width=w, height=h, count=3, dtype="uint8",
++                      crs=ESRI_WORLD_CRS, transform=from_bounds(*bbox, w, h)) as dst:
++            dst.write(rgb.transpose(2, 0, 1))
++        return mem.read()
++
++
++def _fetch_esri_world(frame: LocalFrame, bbox_swne, resolution: float, grid, **_) -> Optional[OrthoImage]:
++    import requests
++    session = requests.Session()
++    src_res = max(ESRI_WORLD_RES, resolution)
++    dst = _mosaic_tiles(frame, grid, resolution, ESRI_WORLD_CRS, src_res, ESRI_WORLD_MAX_PX,
++                        lambda bbox, w, h: _esri_world_tile(session, bbox, w, h))
++    if dst is None:
++        return None
++    return _to_image(dst, grid, resolution, "esri_world",
++                     f"Esri World Imagery MapServer export @{src_res:g} m "
++                     f"({ESRI_WORLD_CRS} -> local); actual resolution varies by location")
++
++
+ def _fetch_osm_tiles(frame: LocalFrame, bbox_swne, resolution: float, grid, cache_dir: Path = Path("data"),
+                      use_cache: bool = True, **_) -> Optional[OrthoImage]:
+     from .osmtiles import fetch_osm_tiles
+@@ -389,12 +431,21 @@ PROVIDERS = {
+     "icgc": _fetch_icgc,
+     "ign_es": _fetch_ign_es,
+     "naip": _fetch_naip,
++    "esri_world": _fetch_esri_world,
+     "osm_tiles": _fetch_osm_tiles,
+ }
+ # providers whose own module caches the result (skip the imagery-level cache for them)
+ _SELF_CACHING = {"osm_tiles"}
+ 
+ 
++def _is_empty_imagery(img: OrthoImage) -> bool:
++    """Reject uniform no-coverage placeholders before they reach image refinement."""
++    step = max(1, img.height // 256, img.width // 256)
++    sample = img.array[::step, ::step].reshape(-1, 3)
++    valid = sample[np.any(sample != 0, axis=1)]
++    return not len(valid) or bool(np.all(valid.min(axis=0) == valid.max(axis=0)))
++
++
+ # --------------------------------------------------------------------------- public API
+ 
+ def fetch_ortho(frame: LocalFrame, bbox_swne: tuple[float, float, float, float],
+@@ -429,9 +480,14 @@ def fetch_ortho(frame: LocalFrame, bbox_swne: tuple[float, float, float, float],
+                 img = OrthoImage.from_geotiff(cpath)
+                 img.source = name
+                 img.cached = True
+-                log.info("ortho cache hit %s [%s] (%dx%d)", cpath, img.label(), img.width,
+-                         img.height)
+-                return img
++                if _is_empty_imagery(img):
++                    log.warning("imagery: cached %s contains only placeholder pixels; refetching", name)
++                    cpath.unlink(missing_ok=True)
++                    img = None
++                if img is not None:
++                    log.info("ortho cache hit %s [%s] (%dx%d)", cpath, img.label(), img.width,
++                             img.height)
++                    return img
+             except Exception as exc:  # corrupt cache -> refetch
+                 log.warning("ortho cache %s unreadable (%s); refetching", cpath, exc)
+         try:
+@@ -442,6 +498,9 @@ def fetch_ortho(frame: LocalFrame, bbox_swne: tuple[float, float, float, float],
+             img = None
+         if img is None:
+             continue
++        if _is_empty_imagery(img):
++            log.warning("imagery: source %s returned only placeholder pixels; trying next source", name)
++            continue
+         img.source = name
+         if not img.fetched:
+             import datetime as _dt
+diff --git a/TwinModel/twinmodel/ingest/osm.py b/TwinModel/twinmodel/ingest/osm.py
+index ed86266..ab066d6 100644
+--- a/TwinModel/twinmodel/ingest/osm.py
++++ b/TwinModel/twinmodel/ingest/osm.py
+@@ -102,6 +102,9 @@ def overpass_query(bbox_swne: tuple[float, float, float, float]) -> str:
+   node["highway"~"^(crossing|traffic_signals|stop|give_way)$"]({bb});
+   node["traffic_sign"]({bb});
+   node["natural"="tree"]({bb});
++  node["highway"="street_lamp"]({bb});
++  node["highway"="bus_stop"]({bb});
++  node["public_transport"="platform"]["bus"="yes"]({bb});
+   way["building"]({bb});
+   relation["building"]({bb});
+   way["amenity"="parking"]({bb});
+diff --git a/TwinModel/twinmodel/lanegraph.py b/TwinModel/twinmodel/lanegraph.py
+index 119f029..20b7113 100644
+--- a/TwinModel/twinmodel/lanegraph.py
++++ b/TwinModel/twinmodel/lanegraph.py
+@@ -244,7 +244,12 @@ def _fillet_corners(coords: list[tuple[float, float]], max_radius: Optional[floa
+             continue
+         # tangent length t = R tan(turn/2), capped at half of either leg
+         half = abs(math.tan(turn / 2.0))
+-        t = min(max_radius * half, 0.5 * legs[i - 1], 0.5 * legs[i])
++        radius = max_radius
++        if G.fillet_max_deviation_m is not None:
++            deviation_per_m = 1.0 / math.cos(turn / 2.0) - 1.0
++            if deviation_per_m > 1e-9:
++                radius = min(radius, G.fillet_max_deviation_m / deviation_per_m)
++        t = min(radius * half, 0.5 * legs[i - 1], 0.5 * legs[i])
+         if t < 0.05:
+             out.append(b)
+             continue
+@@ -773,6 +778,7 @@ class _Cluster:
+     area: Optional[BaseGeometry] = None
+     plaza: Optional[BaseGeometry] = None  # open space between the corner buildings (streetspace)
+     way_nodes: dict[int, set[int]] = field(default_factory=dict)  # internal way -> its node ids
++    mapped_link_surfaces: list[BaseGeometry] = field(default_factory=list)
+     kind: str = "intersection"            # "gore" = freeway merge/diverge, no plaza, no signals
+     gore_role: str = ""                   # "diverge_nose" = the nose junction of a taper-model diverge (7k)
+ 
+@@ -780,6 +786,10 @@ class _Cluster:
+         self.way_ids.add(way_id)
+         self.way_nodes.setdefault(way_id, set()).update(n for n in nodes if n is not None)
+ 
++    def preserve_link_surface(self, xy: list[tuple[float, float]], width: float) -> None:
++        if profiles.get().junction.preserve_bounded_components and len(xy) >= 2 and width > 0:
++            self.mapped_link_surfaces.append(LineString(xy).buffer(width / 2))
++
+ 
+ @dataclass
+ class _Approach:
+@@ -1043,9 +1053,14 @@ def _way_is_road(w: OsmWay, length_m: float, ramp_nodes: frozenset[int] | set[in
+         return False
+     if _is_underground(w.tags):
+         return False  # underground car-park aisles etc. are not part of the surface twin
+-    if hw == "service":
++    if hw in ("service", "track"):
++        # A way may continue beyond its two road junctions, for example up to a gate.
++        through_link = len(shared_nodes.intersection(w.nodes)) >= 2
++        if hw == "track":
++            return through_link and w.tags.get("motor_vehicle", w.tags.get("access")) not in ("no", "private")
+         if is_parking_aisle(w.tags):
+-            if is_driveway(w.tags) and not _driveway_leads_somewhere(w, shared_nodes, lot_nodes or {}):
++            if (is_driveway(w.tags) and not (P.lane.keep_short_service_links and through_link)
++                    and not _driveway_leads_somewhere(w, shared_nodes, lot_nodes or {})):
+                 return False
+             # a lot aisle is a road of its own (profiles.ParkingAisleRules), never subject to
+             # the unnamed-service-way length rule for through streets
+@@ -1059,6 +1074,7 @@ def _way_is_road(w: OsmWay, length_m: float, ramp_nodes: frozenset[int] | set[in
+         if w.tags.get("service") in ("parking_aisle", "driveway", "drive-through", "emergency_access"):
+             return False
+         if (not w.tags.get("name") and length_m < P.lane.service_min_length
++                and not (P.lane.keep_short_service_links and through_link)
+                 and not (aisle_nodes and aisle_nodes.intersection(w.nodes))):
+             return False
+         if not w.tags.get("name") and w.nodes and (w.nodes[0] in ramp_nodes or w.nodes[-1] in ramp_nodes):
+@@ -1301,7 +1317,8 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+             ramp_nodes.update((w.nodes[0], w.nodes[-1]))
+         if is_parking_aisle(w.tags):
+             aisle_nodes.update(w.nodes)
+-        if w.tags.get("highway") in P.lane.drivable_classes and not _is_underground(w.tags):
++        if (w.tags.get("highway") in P.lane.drivable_classes
++                and w.tags.get("area") != "yes" and not _is_underground(w.tags)):
+             for nid in set(w.nodes):
+                 ways_at_node[nid] += 1
+     # a node more than one drivable way uses: a way between two of them carries traffic through,
+@@ -1701,10 +1718,15 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+             # it paves the loop and leaves the entrance with a single arm, so the road that
+             # reaches the lot dead-ends there. 7j splits such a ring into two roads instead.
+             ring = nodes[0] is not None and nodes[0] == nodes[-1]
++            leaves_junction = (P.lane.keep_short_service_links and c_start is not None
++                               and c_start is c_end
++                               and not c_start.hull.buffer(5.0).covers(LineString(xy)))
+             if (c_start is not None and c_start is c_end and length < junction_internal_m
+-                    and not on_bridge and not ring):
++                    and not on_bridge and not ring and not leaves_junction):
+                 for sg in ch.segments:
+                     c_start.absorb(sg.way.id, sg.nodes)
++                    width = sum(l.width for l in spec_for(sg).lanes if l.type == "driving")
++                    c_start.preserve_link_surface(sg.xy, width)
+                 n_internal += 1
+                 continue
+             road = Road(id=f"r{len(roads) + 1}", reference_line=_line3d(xy), lanes=lanes,
+@@ -1713,6 +1735,8 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+                         center_marking=spec.center_marking,
+                         tags={k: v for k, v in head.way.tags.items() if k in _ROAD_TAG_KEYS})
+             road.tags["oneway_road"] = spec.oneway
++            if leaves_junction:
++                road.tags["mapped_junction_link"] = True
+             road.tags["reversed"] = bool(ch.reversed_flags[0])  # runs against the head way
+             aisle = is_parking_aisle(head.way.tags)
+             if aisle:
+@@ -1748,6 +1772,8 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+             # cross-section (which needs both faces) is not measured for them either.
+             # ... and a tunnel runs *under* the buildings: no faces, no canyon
+             faces = (None if (aisle or info is not None
++                              or (P.geometry.fillet_max_deviation_m is not None
++                                  and road.highway in ("service", "track"))
+                               or road.highway in P.lane.grade_separated_classes
+                               or is_tunnel(head.way.tags))
+                      else _measure_faces(road, bld, blockers_for(ch, xy)))
+@@ -1813,7 +1839,7 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+         lo, hi = 0.0, L
+         xnodes = [nid for nid in road_nodes[r.id] if nid in crossing_nodes and nid in node_xy]
+         chamfer: tuple[Optional[float], Optional[float]] = (None, None)
+-        if r.tags.get("cross_section_source") == "buildings" and any(
++        if P.junction.chamfer_scan_m > 0 and r.tags.get("cross_section_source") == "buildings" and any(
+                 road_end_cluster[r.id][e] is not None for e in ("start", "end")):
+             chamfer = streetspace.canyon_extent(
+                 line2d, bld, (float(r.tags["face_left_m"]), float(r.tags["face_right_m"])),
+@@ -1897,7 +1923,7 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+         merges: list[tuple[_Cluster, _Cluster]] = []
+         for r in roads:
+             cs, ce = road_end_cluster[r.id]["start"], road_end_cluster[r.id]["end"]
+-            if retrim(r):
++            if retrim(r) or r.tags.get("mapped_junction_link"):
+                 if cs is not None:
+                     r.predecessor = RoadLink("junction", cs.id)
+                 if ce is not None:
+@@ -1944,6 +1970,16 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+         road_end_cluster[r.id][end] = c
+         set_link(r, end, RoadLink("junction", c.id) if c is not None else None)
+ 
++    def absorb_road(c: _Cluster, r: Road) -> None:
++        ns = road_nodes[r.id]
++        for wid in r.osm_way_ids:
++            c.absorb(wid, ns)
++        if (None not in ns and ns[0] != ns[-1]
++                and degree.get(ns[0], 0) > 1 and degree.get(ns[-1], 0) > 1
++                and not is_bridge(r.tags) and not is_tunnel(r.tags) and osm_layer(r.tags) == 0):
++            c.preserve_link_surface([node_xy[n] for n in ns],
++                                    r.width_left(("driving",)) + r.width_right(("driving",)))
++
+     def free_ends() -> dict[int, list[tuple[Road, str]]]:
+         out: dict[int, list[tuple[Road, str]]] = defaultdict(list)
+         for r in roads:
+@@ -2033,8 +2069,7 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+         ends = road_end_cluster[r.id]
+         for c in (ends["start"], ends["end"]):
+             if c is not None:
+-                for wid in r.osm_way_ids:
+-                    c.absorb(wid, road_nodes[r.id])
++                absorb_road(c, r)
+         if (ends["start"] is None) == (ends["end"] is None):
+             continue
+         c = ends["start"] or ends["end"]
+@@ -2167,6 +2202,12 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+                             continue
+                         ss = [line2d.project(Point(x, y)) for x, y in _ring_coords(ov)]
+                         reach = (max(ss) if end == "start" else min(ss))
++                        trim_distance = reach if end == "start" else line2d.length - reach
++                        max_trim = P.junction.band_overlap_max_trim_m
++                        if max_trim is not None and trim_distance > max_trim:
++                            # Long overlaps between parallel approaches belong to the street,
++                            # not the junction. Trimming them creates block-length connectors.
++                            continue
+                         s_cut = reach if s_cut is None else (max(s_cut, reach) if end == "start" else min(s_cut, reach))
+                     if s_cut is None:
+                         continue
+@@ -2211,6 +2252,7 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+         ca.way_ids |= cb.way_ids
+         for wid, ns in cb.way_nodes.items():
+             ca.way_nodes.setdefault(wid, set()).update(ns)
++        ca.mapped_link_surfaces.extend(cb.mapped_link_surfaces)
+         if cb.area is not None:
+             ca.area = cb.area if ca.area is None else ca.area.union(cb.area)
+         ca.plaza = None
+@@ -2225,8 +2267,7 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+             ends = road_end_cluster[r.id]
+             if ends["start"] is ca and ends["end"] is ca:
+                 # the sliver itself: now internal to the merged junction
+-                for wid in r.osm_way_ids:
+-                    ca.absorb(wid, road_nodes[r.id])
++                absorb_road(ca, r)
+                 roads.remove(r)
+                 by_id.pop(r.id, None)
+             elif ends["start"] is ca or ends["end"] is ca:
+@@ -2261,8 +2302,7 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+         others = [(rb, eb) for rb, eb in free_ends().get(nid, []) if rb is not r] if nid is not None else []
+         if len(others) > 1:
+             continue  # a fork: dropping the road would orphan more than one neighbour
+-        for wid in r.osm_way_ids:
+-            c.absorb(wid, road_nodes[r.id])
++        absorb_road(c, r)
+         roads.remove(r)
+         by_id.pop(r.id, None)
+         n_sliver_absorbed += 1
+@@ -2422,7 +2462,7 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+     #     the arms' street corridors (each from its trimmed end into the junction)
+     n_plaza = 0
+     for c in clusters:
+-        if c.kind == "gore":
++        if c.kind == "gore" or P.junction.plaza_max_area_factor == 0:
+             continue
+         centre = (float(np.mean([p[0] for p in c.xy])), float(np.mean([p[1] for p in c.xy])))
+         corridors = []
+@@ -2459,6 +2499,33 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+     n_loops_split = 0
+     for r in list(roads):
+         cs, ce = road_end_cluster[r.id]["start"], road_end_cluster[r.id]["end"]
++        if (r.predecessor == RoadLink("road", r.id, "end")
++                and r.successor == RoadLink("road", r.id, "start")):
++            # CARLA rejects a same-lane successor and suppresses two-lane cycles.
++            # Keep the ring connected by representing it with three distinct roads.
++            from copy import deepcopy
++
++            line = _line2d(r.reference_line)
++            cuts = [line.length * i / 3 for i in range(4)]
++            parts = [r, deepcopy(r), deepcopy(r)]
++            end_node = road_end_node[r.id]["end"]
++            for i, part in enumerate(parts[1:], start=1):
++                part.id = f"r{next_num}"
++                next_num += 1
++                roads.append(part)
++                by_id[part.id] = part
++                road_end_cluster[part.id] = {"start": None, "end": None}
++                road_end_node[part.id] = {"start": None, "end": end_node if i == 2 else None}
++                road_nodes[part.id] = []
++            road_end_node[r.id]["end"] = None
++            for i, part in enumerate(parts):
++                seg = substring(line, cuts[i], cuts[i + 1])
++                part.reference_line = _line3d(list(seg.coords))
++                orig_line[part.id] = seg
++                part.predecessor = RoadLink("road", parts[i - 1].id, "end")
++                part.successor = RoadLink("road", parts[(i + 1) % 3].id, "start")
++            log.info("%s: split self-linked ring into %s", r.id, [part.id for part in parts])
++            continue
+         if cs is None or cs is not ce or r.length < 4 * P.geometry.min_road_length:
+             continue
+         line2d = _line2d(r.reference_line)
+@@ -2597,6 +2664,8 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+                                   "area_source": "plaza" if c.plaza is not None else "trim",
+                                   "plaza_wkt": (c.plaza.wkt if c.plaza is not None else None),
+                                   "trim_area_wkt": (c.area.wkt if c.area is not None else None),
++                                  **({"mapped_link_surface_wkt": unary_union(c.mapped_link_surfaces).wkt}
++                                     if c.mapped_link_surfaces else {}),
+                                   "n_incoming": len(incoming), "n_outgoing": len(outgoing)})
+         m = 0
+         # (arrival, its lane, departure, its lane, turn) for every movement of this junction
+@@ -2710,7 +2779,13 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+                              c.id, inc.road.id, out.road.id, turn)
+             throughs = [t for t in legal if t[1] == "through"]
+             if len(throughs) > 1:
+-                aligned = [t for t in throughs if t[2] or inc.lateral_gap(t[0]) <= P.junction.through_align_m]
++                in_node = road_end_node[inc.road.id][inc.contact]
++                aligned = [
++                    t for t in throughs
++                    if t[2] or inc.lateral_gap(t[0]) <= P.junction.through_align_m
++                    or (P.lane.keep_short_service_links and in_node is not None
++                        and road_end_node[t[0].road.id][t[0].contact] == in_node)
++                ]
+                 if aligned and len(aligned) < len(throughs):
+                     n_parallel_dropped += len(throughs) - len(aligned)
+                     legal = [t for t in legal if t[1] != "through" or t in aligned]
+@@ -2805,7 +2880,17 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
+ 
+     # 10. point objects (buildings were built first); surface parking lots go to the metadata
+     #     (surfaces.build_surfaces turns them into ``parking`` surfaces)
+-    model.objects = _objects(osm, frame)
++    model.objects = _objects(osm, frame, bbox)
++    if P.sidewalk.include_mapped_paths:
++        meta["footways_wkt"] = [
++            LineString(piece.xy).buffer(0.9, cap_style="flat", join_style="round").wkt
++            for way in osm.ways
++            if way.tags.get("highway") in ("footway", "path")
++            and way.tags.get("foot", way.tags.get("access")) not in ("no", "private")
++            and way.tags.get("area") != "yes"
++            and osm_layer(way.tags) == 0 and not is_bridge(way.tags) and not _is_underground(way.tags)
++            for piece in _clip_way(way, osm, frame, bbox)
++        ]
+     meta["parking_lots_wkt"] = _parking_lots(osm, frame)
+     stats["parking_lots"] = len(meta["parking_lots_wkt"])
+ 
+@@ -4166,12 +4251,20 @@ def _buildings(osm: OsmData, frame: LocalFrame) -> list[Building]:
+     return out
+ 
+ 
+-def _objects(osm: OsmData, frame: LocalFrame) -> list[PointObject]:
++def _objects(osm: OsmData, frame: LocalFrame, bbox) -> list[PointObject]:
+     out: list[PointObject] = []
++    south, west, north, east = bbox
+     for nid, n in osm.nodes.items():
++        if not (south <= n.lat <= north and west <= n.lon <= east):
++            continue
+         kind = None
+         if n.tags.get("natural") == "tree":
+             kind = "tree"
++        elif n.tags.get("highway") == "street_lamp":
++            kind = "street_lamp"
++        elif n.tags.get("highway") == "bus_stop" or (
++                n.tags.get("public_transport") == "platform" and n.tags.get("bus") == "yes"):
++            kind = "bus_stop"
+         elif "traffic_sign" in n.tags:
+             kind = "traffic_sign"
+         if kind is None:
+@@ -4179,7 +4272,7 @@ def _objects(osm: OsmData, frame: LocalFrame) -> list[PointObject]:
+         x, y = frame.to_local(n.lon, n.lat)
+         keep = {k: v for k, v in n.tags.items()
+                 if k in ("traffic_sign", "direction", "leaf_type", "genus", "species", "height",
+-                         "diameter_crown", "circumference")}
++                         "diameter_crown", "circumference", "shelter", "name")}
+         out.append(PointObject(id=f"{kind}{nid}", kind=kind, position=Point(float(x), float(y)),
+                                osm_id=nid, tags=keep))
+     return out
+diff --git a/TwinModel/twinmodel/profiles.py b/TwinModel/twinmodel/profiles.py
+index b8e6d35..b58e7ac 100644
+--- a/TwinModel/twinmodel/profiles.py
++++ b/TwinModel/twinmodel/profiles.py
+@@ -64,6 +64,7 @@ class LaneRules:
+     parking_max: float
+     drivable_classes: frozenset[str]
+     service_min_length: float  # unnamed service ways shorter than this are not roads
++    keep_short_service_links: bool = False  # keep short ways joining two mapped road nodes
+     # grade-separated classes: ways of these classes only ever meet at a gore (merge/diverge),
+     # never at an at-grade intersection, so their intersection nodes do not cluster
+     # (JunctionRules.gore_cluster_m instead of cluster_m) and get no crossings/signals.
+@@ -89,6 +90,7 @@ class SidewalkRules:
+     search_m: float            # sidewalk=separate: look for footway=sidewalk ways this far out
+     parallel_deg: float
+     sample_m: float
++    include_mapped_paths: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+@@ -116,6 +118,7 @@ class BuildingRules:
+     ``building:levels`` x ``level_height_m``, else ``default_levels``."""
+     level_height_m: float = 3.5
+     default_levels: int = 3
++    road_clearance_m: float = 0.25
+ 
+ 
+ @dataclass(frozen=True)
+@@ -134,6 +137,8 @@ class JunctionRules:
+     short_road_m: float        # non-junction roads shorter than this merge into a neighbour
+     band_overlap_m2: float     # a road's full band may not cover another road's carriageway more
+     plaza_sidewalk_m: float = 4.5     # sidewalk band along the corner buildings when no arm has one
++    band_overlap_max_trim_m: Optional[float] = None  # maximum local trim of an arm at a junction
++    preserve_bounded_components: bool = False
+     chamfer_allowance_m: float = 15.0  # how far beyond an arm's face line a corner chamfer may open
+     # junction cover polygon: "convex" = convex hull of the arm-end cross-sections (compact dense-
+     # city clusters, DESIGN.md); "bounded" = union of the arm corridors and the connecting roads'
+@@ -314,6 +319,7 @@ class GeometryRules:
+     fillet_radius_m: float = 30.0   # round every interior corner of a reference line with an arc
+                                     # of (at most) this radius (0: keep the OSM corners)
+     fillet_min_turn_deg: float = 1.5  # ... when it turns at least this much
++    fillet_max_deviation_m: Optional[float] = None  # maximum distance from the mapped corner
+ 
+ 
+ @dataclass(frozen=True)
+@@ -337,6 +343,9 @@ class ElevationRules:
+     junction_blend_m: float
+     connecting_blend_m: float
+     mesh_grid_m: float          # subdivision grid for surfaces when elevation is present
++    max_junction_grade: Optional[float] = None
++    max_deck_grade: Optional[float] = None
++    terrain_smoothing_m: float = 0.0
+     # bridge decks: a DTM has the deck removed, so the deck z is a straight line between its
+     # abutments. The abutment z is the highest DEM sample within this distance of the deck end
+     # (outward along the approach): the DTM steps from deck level down into the trench of the
+@@ -398,6 +407,7 @@ class StreetProfile:
+     sources: DataSources
+     drives_on: Literal["right", "left"] = "right"
+     building: BuildingRules = BuildingRules()
++    plant_unmapped_ground: bool = False
+     # ISO 3166-1 alpha-2 stamped as the ``country`` attribute of every exported xodr
+     # <signal> — the geo-style hint for sign/light prop selection (CARLA parses it into
+     # Signal::GetCountry() but stock TrafficLightManager ignores it today). "OpenDRIVE"
+@@ -649,7 +659,32 @@ US_SUBURBAN = US_URBAN.with_(
+ 
+ # --------------------------------------------------------------------------- registry / selection
+ 
+-PROFILES: dict[str, StreetProfile] = {p.name: p for p in (EU_DENSE, US_URBAN, US_SUBURBAN)}
++RU_DENSE = EU_DENSE.with_(
++    name="ru_dense",
++    signal_country="RU",
++    description="Dense urban profile for Russia using global imagery and Copernicus elevation.",
++    countries=frozenset({"RU"}),
++    plant_unmapped_ground=True,
++    elevation=replace(EU_DENSE.elevation, smooth_window_m=22.0, junction_blend_m=30.0,
++                      mesh_grid_m=2.5, max_junction_grade=0.06, max_deck_grade=0.07,
++                      terrain_smoothing_m=4.0),
++    sidewalk=replace(EU_DENSE.sidewalk, include_mapped_paths=True),
++    geometry=replace(EU_DENSE.geometry, fillet_max_deviation_m=1.25),
++    lane=replace(EU_DENSE.lane, keep_short_service_links=True,
++                 classes={**EU_DENSE.lane.classes, "track": ClassDefaults(2.75, 2, None)},
++                 drivable_classes=EU_DENSE.lane.drivable_classes | {"track"}),
++    building=replace(EU_DENSE.building, road_clearance_m=0.0),
++    parking_aisle=replace(EU_DENSE.parking_aisle, include=True, include_driveways=True),
++    junction=replace(EU_DENSE.junction, cover="bounded", plaza_max_area_factor=0.0,
++                     corner_opening="recess", chamfer_scan_m=0.0, band_overlap_max_trim_m=45.0,
++                     preserve_bounded_components=True),
++    sources=DataSources(ortho=("esri_world", "osm_tiles"), dem=("copernicus_aws", "opentopo")),
++)
++
++
++PROFILES: dict[str, StreetProfile] = {
++    p.name: p for p in (EU_DENSE, US_URBAN, US_SUBURBAN, RU_DENSE)
++}
+ 
+ US_DENSITY_THRESHOLD = 0.30   # building footprint area / land area above this -> us_urban
+ 
+diff --git a/TwinModel/twinmodel/surfaces.py b/TwinModel/twinmodel/surfaces.py
+index 8dff13f..6e024ad 100644
+--- a/TwinModel/twinmodel/surfaces.py
++++ b/TwinModel/twinmodel/surfaces.py
+@@ -807,6 +807,10 @@ def junction_cover_polygon(model: TwinModel, j: Junction,
+         log.warning("junction %s: no geometry to build a polygon from", j.id)
+         return None
+     poly = _clean(unary_union(parts))
++    if cover == "bounded" and profiles.get().junction.preserve_bounded_components:
++        # Lane corridors are authoritative here. Filling islands or bridging detached
++        # polygons can pave a median or join roads that are separate in OSM.
++        return None if poly.is_empty else poly
+     if isinstance(poly, MultiPolygon) and cover == "bounded":
+         # disconnected pieces: link them with corridors as wide as the widest arm
+         poly = _bridge_parts(poly, max(max(carriageway_extent(r)) for _, r in sections) if sections else 1.0)
+@@ -1348,7 +1352,7 @@ def build_surfaces(model: TwinModel,
+         _, incoming = _junction_roads(model, j)
+         plaza_drv = None
+         source = j_cover
+-        if not gore and base is not None and not buildings.is_empty and incoming:
++        if plaza_cap != 0 and not gore and base is not None and not buildings.is_empty and incoming:
+             widths = [w for r, _ in incoming for w in _sidewalk_widths(r) if w > 0]
+             sw = round(max(widths) if widths else P.junction.plaza_sidewalk_m, 3)
+             tag = j.tags.get("plaza_wkt")
+@@ -1405,6 +1409,13 @@ def build_surfaces(model: TwinModel,
+                 poly = base
+         else:
+             poly = base
++        mapped_link_wkt = j.tags.get("mapped_link_surface_wkt")
++        if mapped_link_wkt:
++            # A clustered junction may represent several OSM nodes. Its synthetic
++            # turns can miss the original short way between them. Restore only
++            # the mapped carriageway, leaving adjacent medians intact.
++            mapped_link = shapely_wkt.loads(mapped_link_wkt).difference(buildings)
++            poly = _clean(unary_union([poly, mapped_link]))
+         j.tags["plaza_source"] = source
+         j.tags["polygon_source"] = "surfaces"
+         j.polygon = poly
+@@ -1694,6 +1705,19 @@ def build_surfaces(model: TwinModel,
+         if kind == "sidewalk":
+             sidewalk_so_far = _clean(unary_union(kept)) if kept else Polygon()
+ 
++    mapped_paths = model.metadata.get("footways_wkt", [])
++    if mapped_paths:
++        # Preserve separately mapped paths as well as the sidewalks inferred along roads.
++        paved = drivable_by_layer.get(ground_layer, drivable)
++        occupied = unary_union([paved, buildings, *raised_union_parts])
++        paths = _clean(unary_union([shapely_wkt.loads(wkt) for wkt in mapped_paths]).difference(occupied))
++        for k, part in enumerate(_parts(paths)):
++            model.surfaces.append(Surface(id=f"footway_{k}", kind="sidewalk", geometry=part,
++                                          z_offset=z_of["sidewalk"], source="osm_footway",
++                                          tags={"layer": ground_layer} if multi_layer else {}))
++            raised_union_parts.append(part)
++            walk_parts.append((part, ground_layer))
++
+     for k, (part, lay) in enumerate(paved_slivers):
+         model.surfaces.append(Surface(
+             id=f"drivable_sliver_{k}", kind="drivable", geometry=part, z_offset=0.0, source="osm_tags",
+diff --git a/TwinModel/ue/bake_level.py b/TwinModel/ue/bake_level.py
+index 318820b..ce76b8a 100644
+--- a/TwinModel/ue/bake_level.py
++++ b/TwinModel/ue/bake_level.py
+@@ -633,6 +633,87 @@ def spawn(world, cls, loc, rot, label=None, folder=None):
+     return actor
+ 
+ 
++def place_osm_objects(world, manifest):
++    tree_path = "/Game/Carla/Static/Vegetation/Trees/SM_AcerSaccharum01_S_F"
++    lamp_path = "/Game/Carla/Static/StreetLight/BP_StreetLight01.BP_StreetLight01_C"
++    objects = manifest.get("osm_objects", [])
++    tree = load_asset(tree_path) if any(o["kind"] == "tree" for o in objects) else None
++    lamp = unreal.load_class(None, lamp_path) if any(o["kind"] == "street_lamp" for o in objects) else None
++    transit_meshes = {
++        "bus_stop": [("/Game/Carla/Static/Pole/SM_Pole08", 0.0),
++                     ("/Game/Carla/Static/TrafficSign/TwinFurniture/SM_BusStopMarker", 205.0)],
++        "bus_shelter": [("/Game/Carla/Static/Static/Materials/BusStop02/SM_BusStop02", 0.0),
++                        ("/Game/Carla/Static/Static/Materials/BusStop02/SM_BusStop02_Glass", 0.0)],
++    }
++    counts = dict.fromkeys(("tree", "street_lamp", "bus_stop", "bus_shelter"), 0)
++    for obj in objects:
++        kind = obj["kind"]
++        x, y, z = obj["position_ue"]
++        rot = unreal.Rotator(roll=0, pitch=0, yaw=obj.get("yaw", 0))
++        if kind in transit_meshes:
++            for index, (path, z_offset) in enumerate(transit_meshes[kind]):
++                mesh = load_asset(path) if asset_exists(path) else None
++                if mesh is None:
++                    warn("missing bus-stop mesh " + path)
++                    continue
++                part = spawn(world, unreal.StaticMeshActor, unreal.Vector(x, y, z + z_offset),
++                             rot, "%s_%s" % (obj["id"], index), "Twin/BusStops")
++                if part is not None:
++                    part.static_mesh_component.set_static_mesh(mesh)
++                    counts[kind] += index == 0
++            continue
++        cls = unreal.StaticMeshActor if kind == "tree" and tree else lamp if kind == "street_lamp" else None
++        if cls is None:
++            warn("missing asset for OSM object %s" % obj["id"])
++            continue
++        actor = spawn(world, cls, unreal.Vector(*obj["position_ue"]), unreal.Rotator(0, 0, 0),
++                      obj["id"], "Twin/OSM")
++        if actor is None:
++            continue
++        if kind == "tree":
++            actor.static_mesh_component.set_static_mesh(tree)
++            scale = obj.get("scale", 1.0)
++            actor.set_actor_scale3d(unreal.Vector(scale, scale, scale))
++            actor.set_actor_rotation(rot, False)
++        counts[kind] += 1
++    return counts
++
++
++def place_preview_lights(world, path):
++    """Show signal heads in the editor; CARLA uses its OpenDRIVE lights during play."""
++    with open(path, encoding="utf-8") as src:
++        signals = json.load(src)
++    root = "/Game/Carla/Static/TrafficLight"
++    pole = load_asset("/Game/Carla/Static/Pole/SM_Pole08")
++    heads = {
++        "1000001": load_asset(root + "/SM_TrafficLight_Signal01_A"),
++        "1000002": load_asset(root + "/SM_TrafficLight_Pedestrian01_A"),
++    }
++    placed = 0
++    for signal in signals:
++        p = signal["placement"]
++        head = heads.get(signal["type"])
++        if p.get("status") != "ok" or pole is None or head is None:
++            continue
++        height = 220 if signal["type"] == "1000002" else 315
++        rot = unreal.Rotator(roll=0, pitch=0, yaw=signal["yaw"] + 90)
++        for mesh, z, suffix in ((pole, 0, "pole"), (head, height, "head")):
++            actor = spawn(world, unreal.StaticMeshActor,
++                          unreal.Vector(p["x"] * 100, p["y"] * 100, p["z"] * 100 + z),
++                          rot, "OSM_TL_%s_%s" % (signal["id"], suffix), "Twin/TrafficLightsPreview")
++            if actor is None:
++                continue
++            component = actor.static_mesh_component
++            component.set_static_mesh(mesh)
++            component.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
++            actor.set_actor_hidden_in_game(True)
++            if suffix == "pole":
++                actor.set_actor_scale3d(unreal.Vector(1, 1, height / 235))
++            else:
++                placed += 1
++    return placed
++
++
+ def place(world, manifest, mesh_paths, name):
+     placed = []
+     for a in manifest["assets"]:
+@@ -1277,13 +1358,16 @@ def build_navigation_data(name, map_root=MAP_ROOT):
+     external actors, which the commandlet running this script still has open.
+     """
+     level = "%s/%s/%s" % (map_root.rstrip("/"), name, name)
+-    editor = os.path.join(unreal.Paths.engine_dir(), "Binaries", "Linux", "UnrealEditor")
++    platform, binary = (("Win64", "UnrealEditor-Cmd.exe") if os.name == "nt"
++                        else ("Linux", "UnrealEditor"))
++    editor = unreal.Paths.convert_relative_path_to_full(
++        os.path.join(unreal.Paths.engine_dir(), "Binaries", platform, binary))
+     uproject = unreal.Paths.convert_relative_path_to_full(unreal.Paths.get_project_file_path())
+     done = {}
+     for builder in NAV_BUILDERS:
+         cmd = [editor, uproject, level, "-run=WorldPartitionBuilderCommandlet",
+                "-Builder=%s" % builder, "-SCCProvider=None", "-nullrhi", "-unattended"]
+-        proc = subprocess.run(cmd, capture_output=True, text=True)
++        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+         done[builder] = proc.returncode == 0
+         if proc.returncode != 0:
+             tail = (proc.stdout or proc.stderr or "").strip().splitlines()
+@@ -1310,11 +1394,19 @@ def main(argv):
+     ap.add_argument("--map-root", default=MAP_ROOT)
+     ap.add_argument("--mesh-root", default=MESH_ROOT, help="format with {semantic} and {name}")
+     ap.add_argument("--no-nanite", action="store_true")
++    ap.add_argument("--uniform-ground", action="store_true",
++                    help="use one ground material across all mesh tiles")
++    ap.add_argument("--uniform-road", action="store_true",
++                    help="use one asphalt material across road meshes and crossings")
++    ap.add_argument("--traffic-signals-file", help="place traffic light rigs from tools/xodr_signals.py")
++    ap.add_argument("--preview-traffic-lights", help="show stock meshes at signal locations in the editor")
+     ap.add_argument("--skip-import", action="store_true", help="reuse already imported meshes")
+     ap.add_argument("--report", default=None)
+     ap.add_argument("--no-navmesh", action="store_true",
+                     help="skip the nav bounds volume, the RecastNavMesh and both "
+                          "World Partition navigation builders")
++    ap.add_argument("--skip-nav-builders", action="store_true",
++                    help="save the basic Recast mesh without running the external builders")
+     ap.add_argument("--no-tm-cache", action="store_true",
+                     help="skip cooking the Traffic Manager's InMemoryMap cache")
+     ap.add_argument("--python-bin", default=None,
+@@ -1356,7 +1448,13 @@ def main(argv):
+         a = by_asset[asset_name]
+         mesh = load_asset(path)
+         variants = mats.get(asset_key(a)) or mats.get("road")
+-        mic, vi = pick_variant(name, a, variants)
++        if args.uniform_ground and asset_key(a) in ("ground", "grass") and mats.get("ground"):
++            mic, vi = mats["ground"][0], 0
++        elif args.uniform_road and asset_key(a) == "road":
++            vi = int(a["kind"] == "parking" and len(variants) > 1)
++            mic = variants[vi]
++        else:
++            mic, vi = pick_variant(name, a, variants)
+         variant_of[asset_name] = vi
+         info = finish_mesh(mesh, mic, a["kind"], nanite=not args.no_nanite)
+         info["path"] = path
+@@ -1369,6 +1467,9 @@ def main(argv):
+ 
+     world = new_level(map_path)
+     placed, n_sp = place(world, manifest, mesh_paths, name)
++    report["osm_objects_placed"] = place_osm_objects(world, manifest)
++    if args.preview_traffic_lights:
++        report["traffic_light_previews"] = place_preview_lights(world, args.preview_traffic_lights)
+     report["actors_placed"] = len(placed)
+     report["spawn_points_placed"] = n_sp
+     if args.buildings == "procedural":
+@@ -1388,8 +1489,14 @@ def main(argv):
+                             else setup_navigation(manifest, name, args.map_root))
+ 
+     # after the save: both builders load the level from disk in their own editor
+-    report["navigation_builders"] = (None if args.no_navmesh
++    report["navigation_builders"] = (None if args.no_navmesh or args.skip_nav_builders
+                                      else build_navigation_data(name, args.map_root))
++    if args.traffic_signals_file and ok:
++        import place_traffic_lights
++        report["traffic_lights_exit"] = place_traffic_lights.main([
++            "--name", name, "--signals", args.traffic_signals_file, "--map-root", args.map_root,
++            "--rig", os.path.join(os.path.dirname(os.path.abspath(__file__)), "rigs"),
++        ])
+ 
+     sizes = {}
+     map_dir = content_dir_for(args.map_root)
