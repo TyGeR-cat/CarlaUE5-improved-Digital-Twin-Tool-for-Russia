@@ -1,0 +1,50 @@
+diff --git a/Unreal/CMakeLists.txt b/Unreal/CMakeLists.txt
+index 480cf62..448d37a 100644
+--- a/Unreal/CMakeLists.txt
++++ b/Unreal/CMakeLists.txt
+@@ -288,22 +288,29 @@ set (
+ )
+ 
+ foreach (DEF_FILE ${CARLA_UNREAL_DEF_FILES})
+-  list (
+-    APPEND
+-    CARLA_UNREAL_CONFIGURE_COMMANDS
+-    COMMAND
+-      ${CMAKE_COMMAND}
+-    ARGS
+-      -E create_symlink
+-      ${CMAKE_CURRENT_BINARY_DIR}/${DEF_FILE}
+-      ${CARLA_UE_CARLA_PATH}/${DEF_FILE}
+-    COMMAND
+-      ${CMAKE_COMMAND}
+-    ARGS
+-      -E create_symlink
+-      ${CMAKE_CURRENT_BINARY_DIR}/${DEF_FILE}
+-      ${CARLA_UE_CARLA_TOOLS_PATH}/${DEF_FILE}
+-  )
++  if (WIN32)
++    list (
++      APPEND
++      CARLA_UNREAL_CONFIGURE_COMMANDS
++      COMMAND ${CMAKE_COMMAND} -E copy_if_different
++        ${CMAKE_CURRENT_BINARY_DIR}/${DEF_FILE}
++        ${CARLA_UE_CARLA_PATH}/${DEF_FILE}
++      COMMAND ${CMAKE_COMMAND} -E copy_if_different
++        ${CMAKE_CURRENT_BINARY_DIR}/${DEF_FILE}
++        ${CARLA_UE_CARLA_TOOLS_PATH}/${DEF_FILE}
++    )
++  else ()
++    list (
++      APPEND
++      CARLA_UNREAL_CONFIGURE_COMMANDS
++      COMMAND ${CMAKE_COMMAND} -E create_symlink
++        ${CMAKE_CURRENT_BINARY_DIR}/${DEF_FILE}
++        ${CARLA_UE_CARLA_PATH}/${DEF_FILE}
++      COMMAND ${CMAKE_COMMAND} -E create_symlink
++        ${CMAKE_CURRENT_BINARY_DIR}/${DEF_FILE}
++        ${CARLA_UE_CARLA_TOOLS_PATH}/${DEF_FILE}
++    )
++  endif ()
+ endforeach ()
+ 
+ add_custom_command (
